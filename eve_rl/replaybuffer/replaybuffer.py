@@ -28,6 +28,9 @@ class Episode:
         self.flat_state_to_state = flat_obs_to_obs
         self.seed = seed
         self.options = options
+        # Step counters at episode completion (stamped by worker)
+        self.explore_step_at_completion: Optional[int] = None
+        self.update_step_at_completion: Optional[int] = None
 
     def add_transition(
         self,
@@ -61,6 +64,9 @@ class EpisodeReplay:
     actions: List[np.ndarray]
     rewards: List[float]
     terminals: List[bool]
+
+    def to_replay(self):
+        return self
 
     def __len__(self):
         return len(self.actions)

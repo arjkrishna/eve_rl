@@ -21,6 +21,31 @@ from .single import Single, Algo, ReplayBuffer, gym
 from ..replaybuffer import Episode
 
 
+def _move_state_dict_to_cpu(state_dict):
+    """
+    Recursively move all tensors in a state dict to CPU.
+    
+    This is necessary because CUDA tensors cannot be sent through
+    multiprocessing queues - they cause 'invalid resource handle' errors.
+    
+    Args:
+        state_dict: A dict, tensor, or other value
+        
+    Returns:
+        The same structure with all tensors moved to CPU
+    """
+    if isinstance(state_dict, torch.Tensor):
+        return state_dict.cpu()
+    elif isinstance(state_dict, dict):
+        return {k: _move_state_dict_to_cpu(v) for k, v in state_dict.items()}
+    elif isinstance(state_dict, list):
+        return [_move_state_dict_to_cpu(v) for v in state_dict]
+    elif isinstance(state_dict, tuple):
+        return tuple(_move_state_dict_to_cpu(v) for v in state_dict)
+    else:
+        return state_dict
+
+
 def file_handler_callback(handler: logging.FileHandler):
     handler_dict = {
         handler.name: {
@@ -87,6 +112,7 @@ def run(
     is_shutdown,
     name,
     nice_level: int,
+    diagnostics_config: Optional[Dict] = None,
 ):
     if platform.system() != "Windows":
         os.nice(nice_level)
@@ -116,6 +142,16 @@ def run(
         )
         agent.step_counter = step_counter
         agent.episode_counter = episode_counter
+        
+        # Initialize diagnostics logger for trainer subprocess
+        if diagnostics_config is not None and diagnostics_config.get("enabled", False):
+            from ..util.diagnostics_logger import DiagnosticsLogger, DiagnosticsConfig
+            config = DiagnosticsConfig.from_dict(diagnostics_config)
+            agent.diagnostics = DiagnosticsLogger(
+                config=config,
+                process_name=name,
+            )
+            logger.info(f"Diagnostics logging initialized for {name}")
         while not shutdown.is_set():
             try:
                 task = task_queue.get(timeout=1)
@@ -136,6 +172,14 @@ def run(
                     episode_limit=task[4],
                     custom_action_low=task[5],
                     custom_action_high=task[6],
+                )
+            elif task_name == "heuristic_seed":
+                result = agent.heuristic_seed(
+                    steps=task[1],
+                    episodes=task[2],
+                    step_limit=task[3],
+                    episode_limit=task[4],
+                    heuristic_factory=task[5],
                 )
             elif task_name == "explore":
                 result = agent.explore(
@@ -173,8 +217,11 @@ def run(
             elif task_name == "state_dicts_network":
                 destination = task[1]
                 state_dicts = agent.algo.state_dicts_network(destination)
-                model_queue.put(state_dicts)
-                del state_dicts
+                # Move all tensors to CPU before sending through queue
+                # CUDA tensors cannot be pickled/sent via multiprocessing queues
+                cpu_state_dicts = _move_state_dict_to_cpu(state_dicts)
+                model_queue.put(cpu_state_dicts)
+                del state_dicts, cpu_state_dicts
                 continue
             elif task_name == "load_state_dicts_network":
                 state_dicts = task[1]
@@ -183,8 +230,11 @@ def run(
                 continue
             elif task_name == "state_dicts_optimizer":
                 state_dicts = agent.algo.state_dicts_optimizer()
-                model_queue.put(state_dicts)
-                del state_dicts
+                # Move all tensors to CPU before sending through queue
+                # Optimizer state contains momentum buffers on CUDA
+                cpu_state_dicts = _move_state_dict_to_cpu(state_dicts)
+                model_queue.put(cpu_state_dicts)
+                del state_dicts, cpu_state_dicts
                 continue
             elif task_name == "load_state_dicts_optimizer":
                 state_dicts = task[1]
@@ -193,13 +243,42 @@ def run(
                 continue
             elif task_name == "state_dicts_scheduler":
                 state_dicts = agent.algo.state_dicts_scheduler()
-                model_queue.put(state_dicts)
-                del state_dicts
+                # Move to CPU for safety (schedulers typically don't have CUDA tensors)
+                cpu_state_dicts = _move_state_dict_to_cpu(state_dicts)
+                model_queue.put(cpu_state_dicts)
+                del state_dicts, cpu_state_dicts
                 continue
             elif task_name == "load_state_dicts_scheduler":
                 state_dicts = task[1]
                 agent.algo.load_state_dicts_scheduler(state_dicts)
                 del state_dicts
+                continue
+            elif task_name == "set_probe_states":
+                # Set probe states for diagnostics evaluation
+                probe_states = task[1]
+                if agent.diagnostics is not None:
+                    import numpy as np
+                    agent.diagnostics.set_probe_states(
+                        np.array(probe_states), 
+                        device=device
+                    )
+                    logger.info(f"Set {len(probe_states)} probe states")
+                continue
+            elif task_name == "save_policy_snapshot":
+                # Save policy-only checkpoint
+                snapshot_path = task[1]
+                policy_state = agent.algo.model.policy.state_dict()
+                torch.save({
+                    "policy": policy_state,
+                    "update_step": agent.step_counter.update,
+                    "explore_step": agent.step_counter.exploration,
+                }, snapshot_path)
+                logger.info(f"Saved policy snapshot to {snapshot_path}")
+                continue
+            elif task_name == "flush_diagnostics":
+                # Flush diagnostics logs to disk
+                if agent.diagnostics is not None:
+                    agent.diagnostics.flush()
                 continue
             elif task_name == "shutdown":
                 break
@@ -239,6 +318,7 @@ class SingleAgentProcess(Agent):
         step_counter: StepCounterShared = None,
         episode_counter: EpisodeCounterShared = None,
         nice_level: int = 0,
+        diagnostics_config: Optional[Dict] = None,
     ) -> None:
         self.logger = logging.getLogger(self.__module__)
         self.agent_id = agent_id
@@ -251,6 +331,7 @@ class SingleAgentProcess(Agent):
 
         self.device = device
         self.parent_agent = parent_agent
+        self.diagnostics_config = diagnostics_config
 
         self._step_counter = step_counter or StepCounterShared()
         self._episode_counter = episode_counter or EpisodeCounterShared()
@@ -284,6 +365,7 @@ class SingleAgentProcess(Agent):
                 self._is_shutdown,
                 name,
                 nice_level,
+                diagnostics_config,
             ],
             name=name,
         )
@@ -308,6 +390,27 @@ class SingleAgentProcess(Agent):
                 episode_limit,
                 custom_action_low,
                 custom_action_high,
+            ]
+        )
+
+    def heuristic_seed(
+        self,
+        *,
+        steps: Optional[int] = None,
+        episodes: Optional[int] = None,
+        step_limit: Optional[int] = None,
+        episode_limit: Optional[int] = None,
+        heuristic_factory=None,
+    ) -> None:
+        """Send heuristic seeding task to worker."""
+        self._task_queue.put(
+            [
+                "heuristic_seed",
+                steps,
+                episodes,
+                step_limit,
+                episode_limit,
+                heuristic_factory,
             ]
         )
 
@@ -425,6 +528,27 @@ class SingleAgentProcess(Agent):
     def load_state_dicts_scheduler(self, states_dict: Dict[str, Any]):
         try:
             self._task_queue.put(["load_state_dicts_scheduler", states_dict])
+        except ValueError:
+            self.close()
+
+    def set_probe_states(self, probe_states):
+        """Set probe states for diagnostics evaluation."""
+        try:
+            self._task_queue.put(["set_probe_states", probe_states])
+        except ValueError:
+            self.close()
+
+    def save_policy_snapshot(self, path: str):
+        """Save policy-only snapshot to disk."""
+        try:
+            self._task_queue.put(["save_policy_snapshot", path])
+        except ValueError:
+            self.close()
+
+    def flush_diagnostics(self):
+        """Flush diagnostics logs to disk."""
+        try:
+            self._task_queue.put(["flush_diagnostics"])
         except ValueError:
             self.close()
 

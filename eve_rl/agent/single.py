@@ -184,6 +184,10 @@ class Single(SingleEvalOnly, Agent):
         self.to(device)
         self._next_batch = None
         self._replay_too_small = True
+        
+        # Diagnostics logger (set externally by subprocess runner)
+        self.diagnostics = None
+        
         self.logger.info("Single agent initialized")
 
     def heatup(
@@ -256,6 +260,80 @@ class Single(SingleEvalOnly, Agent):
         self._log_task_completion("heatup", n_steps, t_duration, n_episodes)
         return episodes_data
 
+    def heuristic_seed(
+        self,
+        *,
+        steps: Optional[int] = None,
+        episodes: Optional[int] = None,
+        step_limit: Optional[int] = None,
+        episode_limit: Optional[int] = None,
+        heuristic_factory=None,
+    ) -> List[Episode]:
+        """Seed replay buffer with heuristic-guided episodes.
+        
+        Similar to heatup() but uses a heuristic controller instead of
+        random actions. The heuristic follows the centerline path.
+        
+        Args:
+            steps: Target number of steps (mutually exclusive with episodes)
+            episodes: Target number of episodes (mutually exclusive with steps)
+            step_limit: Maximum steps per episode
+            episode_limit: Maximum number of episodes
+            heuristic_factory: Factory object with .create(env) method that
+                returns a callable action function
+        
+        Returns:
+            List of collected episodes
+        """
+        t_start = perf_counter()
+        self.logger.info(
+            f"Heuristic seeding: {steps=}, {episodes=}, {step_limit=}, {episode_limit=}"
+        )
+        # Use "heatup" counters since heuristic seeding is a pre-training phase
+        step_limit, episode_limit = self._log_and_convert_limits(
+            "heatup", steps, step_limit, episodes, episode_limit
+        )
+
+        episodes_data = []
+        
+        # Create heuristic action function for this environment
+        if heuristic_factory is not None:
+            heuristic_action = heuristic_factory.create(self.env_train)
+        else:
+            raise ValueError(
+                "heuristic_factory is required for heuristic_seed. "
+                "Pass a HeuristicActionFunctionFactory instance."
+            )
+
+        n_episodes = 0
+        n_steps = 0
+        while (
+            self.step_counter.heatup < step_limit
+            and self.episode_counter.heatup < episode_limit
+        ):
+            with self.episode_counter.lock:
+                self.episode_counter.heatup += 1
+
+            # Reset heuristic at episode start
+            heuristic_action.reset()
+            
+            episode, n_steps_episode = self._play_episode(
+                env=self.env_train,
+                action_function=heuristic_action,
+                consecutive_actions=self.consecutive_action_steps,
+            )
+
+            with self.step_counter.lock:
+                self.step_counter.heatup += n_steps_episode
+            n_steps += n_steps_episode
+            n_episodes += 1
+            self.replay_buffer.push(episode)
+            episodes_data.append(episode)
+
+        t_duration = perf_counter() - t_start
+        self._log_task_completion("heatup", n_steps, t_duration, n_episodes)
+        return episodes_data
+
     def explore(
         self,
         *,
@@ -288,6 +366,10 @@ class Single(SingleEvalOnly, Agent):
 
             with self.step_counter.lock:
                 self.step_counter.exploration += n_steps_episode
+                # Stamp episode with step counters at completion time (inside lock
+                # to avoid race where another worker increments before we read)
+                episode.explore_step_at_completion = self.step_counter.exploration
+            episode.update_step_at_completion = self.step_counter.update
 
             n_episodes += 1
             n_steps += n_steps_episode
@@ -322,10 +404,93 @@ class Single(SingleEvalOnly, Agent):
             result = self.algo.update(batch)
             results.append(result)
             n_steps += 1
+            
+            # Log diagnostics after each gradient step
+            if self.diagnostics is not None:
+                self.diagnostics.log_losses(
+                    update_step=self.step_counter.update,
+                    explore_step=self.step_counter.exploration,
+                    q1_loss=float(result[0]),
+                    q2_loss=float(result[1]),
+                    policy_loss=float(result[2]),
+                    **self.algo.last_metrics,
+                )
+                
+                # Log probe values periodically
+                if (self.diagnostics.probe_states is not None and 
+                    self.step_counter.update % self.diagnostics.config.log_probe_values_every_n_steps == 0):
+                    probe_values = self.algo.compute_probe_values(
+                        self.diagnostics.probe_states
+                    )
+                    self.diagnostics.log_probe_values(
+                        update_step=self.step_counter.update,
+                        probe_values=probe_values,
+                        explore_step=self.step_counter.exploration,  # NEW: Added for timestamp correlation
+                    )
+                
+                # Log batch samples periodically
+                if self.step_counter.update % self.diagnostics.config.log_batch_samples_every_n_steps == 0:
+                    try:
+                        self._log_batch_samples(batch)
+                    except Exception as e:
+                        self.logger.warning(f"Failed to log batch samples at step {self.step_counter.update}: {e}")
 
         t_duration = perf_counter() - t_start
         self._log_task_completion("update", n_steps, t_duration)
         return results
+
+    def _log_batch_samples(self, batch):
+        """Log sampled transitions from the current batch."""
+        if self.diagnostics is None:
+            self.logger.debug("_log_batch_samples: diagnostics is None, skipping")
+            return
+            
+        (all_states, actions, rewards, dones, padding_mask) = batch
+        
+        # Log batch shape info for debugging (only first time)
+        if self.step_counter.update <= 100:
+            self.logger.info(
+                f"_log_batch_samples: batch shapes - states={all_states.shape}, "
+                f"actions={actions.shape}, rewards={rewards.shape}, dones={dones.shape}"
+            )
+        
+        # Determine number of samples to log
+        n_samples = min(
+            self.diagnostics.config.n_batch_samples,
+            all_states.shape[0]
+        )
+        
+        # Sample random indices from the batch
+        batch_size = all_states.shape[0]
+        sample_indices = np.random.choice(batch_size, size=n_samples, replace=False).tolist()
+        
+        # Get next states (shifted by 1 in sequence dimension)
+        seq_length = actions.shape[1]
+        next_states = all_states[:, 1:seq_length+1, :] if all_states.shape[1] > seq_length else None
+        
+        # Compute actor/critic values for sampled transitions
+        batch_samples = self.algo.compute_batch_sample_values(
+            states=all_states[:, :seq_length, :],
+            actions=actions,
+            rewards=rewards,
+            dones=dones,
+            next_states=next_states,
+            sample_indices=sample_indices,
+        )
+        
+        # Log info about computed samples
+        if self.step_counter.update <= 100:
+            self.logger.info(f"_log_batch_samples: computed {len(batch_samples)} samples")
+        
+        # Log the samples
+        self.diagnostics.log_batch_samples(
+            update_step=self.step_counter.update,
+            explore_step=self.step_counter.exploration,
+            batch_samples=batch_samples,
+        )
+        
+        if self.step_counter.update <= 100:
+            self.logger.info(f"_log_batch_samples: successfully logged at step {self.step_counter.update}")
 
     def explore_and_update(
         self,
@@ -347,6 +512,10 @@ class Single(SingleEvalOnly, Agent):
         return explore_result, update_result
 
     def close(self):
+        # Close diagnostics logger if present
+        if self.diagnostics is not None:
+            self.diagnostics.close()
+            
         self.env_train.close()
         if id(self.env_train) != id(self.env_eval):
             self.env_eval.close()

@@ -63,5 +63,14 @@ class VanillaEpisode(ReplayBuffer):
         copy.position = self.position
         return copy
 
+    def export_all(self):
+        """Return (buffer_entries, position) for serialization."""
+        return (list(self.buffer), self.position)
+
+    def import_all(self, episodes, position):
+        """Replace buffer contents with imported episodes."""
+        self.buffer = list(episodes)
+        self.position = position % self.capacity if episodes else 0
+
     def close(self):
         del self.buffer

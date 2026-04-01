@@ -276,6 +276,7 @@ class Synchron(SynchronEvalOnly, Agent):
         consecutive_action_steps: int = 1,
         normalize_actions: bool = True,
         timeout_worker_after_reaching_limit: float = 90,
+        diagnostics_config: Optional[Dict] = None,
     ) -> None:
         self.algo = algo
         self.algo.to(torch.device("cpu"))
@@ -286,6 +287,7 @@ class Synchron(SynchronEvalOnly, Agent):
         self.consecutive_action_steps = consecutive_action_steps
         self.normalize_actions = normalize_actions
         self.timeout_worker_after_reaching_limit = timeout_worker_after_reaching_limit
+        self.diagnostics_config = diagnostics_config
 
         self.logger = logging.getLogger(self.__module__)
         self.n_worker = n_worker
@@ -293,6 +295,11 @@ class Synchron(SynchronEvalOnly, Agent):
         self.replay_buffer = replay_buffer
         self.step_counter = StepCounterShared()
         self.episode_counter = EpisodeCounterShared()
+
+        # Sync update_step to replay buffer's shared Value for episode stamping.
+        # This writes the integer value to a shared mp.Value that the subprocess
+        # inherited at spawn time. Called here and periodically during updates.
+        self.replay_buffer.set_step_counter(self.step_counter)
 
         for i in range(n_worker):
             self.worker.append(self._create_worker_agent(i))
@@ -344,6 +351,68 @@ class Synchron(SynchronEvalOnly, Agent):
         self._log_task_completion("heatup", n_steps, t_duration, n_episodes)
         return result
 
+    def heuristic_seed(
+        self,
+        *,
+        steps: Optional[int] = None,
+        episodes: Optional[int] = None,
+        step_limit: Optional[int] = None,
+        episode_limit: Optional[int] = None,
+        heuristic_factory=None,
+    ) -> List[Episode]:
+        """Seed replay buffer using parallel workers with heuristic controller.
+        
+        Uses the same counters as heatup since both are pre-training phases.
+        
+        Args:
+            steps: Target number of total steps across all workers
+            episodes: Target number of total episodes across all workers
+            step_limit: Maximum steps per episode
+            episode_limit: Maximum episodes per worker
+            heuristic_factory: Factory with .create(env) method returning action function
+        
+        Returns:
+            List of collected episodes from all workers
+        """
+        t_start = perf_counter()
+        steps_start = self.step_counter.heatup
+        episodes_start = self.episode_counter.heatup
+        
+        self.logger.info(
+            f"Parallel heuristic seeding: {steps=}, {episodes=}, "
+            f"{step_limit=}, {episode_limit=}, n_workers={self.n_worker}"
+        )
+        
+        # Use "heatup" counters since heuristic seeding is a pre-training phase
+        step_limit, episode_limit = self._log_and_convert_limits(
+            "heatup", steps, step_limit, episodes, episode_limit
+        )
+        
+        # Dispatch heuristic_seed task to all workers
+        for agent in self.worker:
+            agent.heuristic_seed(
+                step_limit=step_limit,
+                episode_limit=episode_limit,
+                heuristic_factory=heuristic_factory,
+            )
+        
+        # Heuristic episodes can take 500-800s (1000 steps × 0.5-0.8s/step).
+        # The default 90s timeout kills workers mid-episode, losing their results.
+        # Temporarily increase to 1200s so all workers finish their last episode.
+        saved_timeout = self.timeout_worker_after_reaching_limit
+        self.timeout_worker_after_reaching_limit = max(saved_timeout, 1200)
+        
+        # Wait for workers to complete (uses heatup counters)
+        result = self._get_worker_results(step_limit, episode_limit, "heatup")
+        
+        self.timeout_worker_after_reaching_limit = saved_timeout
+        
+        n_steps = self.step_counter.heatup - steps_start
+        n_episodes = self.episode_counter.heatup - episodes_start
+        t_duration = perf_counter() - t_start
+        self._log_task_completion("heatup", n_steps, t_duration, n_episodes)
+        return result
+
     def explore(
         self,
         *,
@@ -383,6 +452,9 @@ class Synchron(SynchronEvalOnly, Agent):
         result = self._get_trainer_results()
         self._update_algo_state_dicts()
         self._worker_load_state_dicts_network(self.algo.state_dicts_network())
+
+        # Sync current update_step to replay buffer for accurate episode stamping
+        self.replay_buffer.set_step_counter(self.step_counter)
 
         n_steps = self.step_counter.update - steps_start
         t_duration = perf_counter() - t_start
@@ -483,6 +555,16 @@ class Synchron(SynchronEvalOnly, Agent):
         )
         self._update_algo_state_dicts()
         self._worker_load_state_dicts_network(self.algo.state_dicts_network())
+
+        # Re-stamp episodes with accurate update_step from replay buffer arrival time.
+        # The replay buffer subprocess reads step_counter.update when each episode
+        # arrives, which is more accurate than the worker's stale read.
+        arrival_map = self.replay_buffer.drain_episode_arrivals()
+        if arrival_map:
+            for episode in explore_results:
+                explore_step = getattr(episode, 'explore_step_at_completion', None)
+                if explore_step is not None and explore_step in arrival_map:
+                    episode.update_step_at_completion = arrival_map[explore_step]
 
         return explore_results, update_result
 
@@ -585,7 +667,23 @@ class Synchron(SynchronEvalOnly, Agent):
             step_counter=self.step_counter,
             episode_counter=self.episode_counter,
             nice_level=0,
+            diagnostics_config=self.diagnostics_config,
         )
+
+    def set_probe_states(self, probe_states):
+        """Set probe states for diagnostics evaluation in trainer subprocess."""
+        if self.trainer is not None:
+            self.trainer.set_probe_states(probe_states)
+
+    def save_policy_snapshot(self, path: str):
+        """Save policy-only snapshot from trainer subprocess."""
+        if self.trainer is not None:
+            self.trainer.save_policy_snapshot(path)
+
+    def flush_diagnostics(self):
+        """Flush diagnostics logs in trainer subprocess."""
+        if self.trainer is not None:
+            self.trainer.flush_diagnostics()
 
     def load_checkpoint(self, file_path: str) -> None:
         super().load_checkpoint(file_path)
