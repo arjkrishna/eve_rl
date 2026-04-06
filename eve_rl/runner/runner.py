@@ -52,7 +52,7 @@ class Runner(EveRLObject):
         self._next_snapshot_step = policy_snapshot_every_steps
         self._probe_states_set = False
         self._eval_count = 0
-        self._replay_save_interval = 4  # save replay buffer every N evals
+        self._replay_save_interval = 1  # save replay buffer every eval (with checkpoint)
         
         # Episode summary logger
         self._episode_summary_file = None
